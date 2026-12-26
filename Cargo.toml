@@ -11,9 +11,9 @@ winit = "0.30"
 
 [[bin]]
 name = "mandel32"
-path = "src/mandel_f32.rs"
+path = "src/bin/mandel_f32.rs"
 
 
 [[bin]]
 name = "mandel64"
-path = "src/mandel_f64.rs"
+path = "src/bin/mandel_f64.rs"
