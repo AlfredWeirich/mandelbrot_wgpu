@@ -1,4 +1,4 @@
-use wgpu_mandelbrot::FractalBackend;
+use mandelbrot_wgpu::FractalBackend;
 
 const COMPUTE_SHADER: &str = r#"
 struct Params {                                     
@@ -76,5 +76,5 @@ impl FractalBackend for Mandel32Backend {
 }
 
 fn main() {
-    wgpu_mandelbrot::run_app(|| Mandel32Backend);
+    mandelbrot_wgpu::run_app(|| Mandel32Backend);
 }

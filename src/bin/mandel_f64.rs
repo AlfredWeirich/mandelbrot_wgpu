@@ -1,4 +1,4 @@
-use wgpu_mandelbrot::FractalBackend;
+use mandelbrot_wgpu::FractalBackend;
 
 fn split_f64(v: f64) -> (f32, f32) {
     let hi = v as f32;
@@ -115,5 +115,5 @@ impl FractalBackend for Mandel64Backend {
 }
 
 fn main() {
-    wgpu_mandelbrot::run_app(|| Mandel64Backend);
+    mandelbrot_wgpu::run_app(|| Mandel64Backend);
 }
