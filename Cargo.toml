@@ -1,7 +1,13 @@
 [package]
 name = "mandelbrot_wgpu"
-version = "0.1.0"
+version = "0.0.5"
 edition = "2021"
+description = "Interactive GPU-accelerated Mandelbrot fractal explorer using wgpu compute shaders (f32 and emulated f64)"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/AlfredWeirich/mandelbrot_wgpu"
+keywords = ["mandelbrot", "fractal", "wgpu", "shader", "graphics"]
+categories = ["graphics", "rendering", "visualization", "mathematics"]
+exclude = [".tokensave/**", ".git_save/**", ".DS_Store"]
 
 [dependencies]
 pollster = "0.3"
