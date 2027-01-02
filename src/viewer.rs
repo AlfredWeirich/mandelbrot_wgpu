@@ -2,8 +2,9 @@
 //!
 //! Renders compute shaders directly into an `Rgba8Unorm` storage texture (avoiding
 //! `bytes_per_row` buffer-to-texture copies and BGRA/RGBA channel swaps across OS backends),
-//! tracks a dirty flag so unchanged frames skip redundant compute passes, and supports
-//! smooth exponential zoom, pan, reset (`R`), iteration tuning (`[` / `]`), and `Esc` exit.
+//! tracks a 106-bit Double-Double ([`Dd`]) camera center for ultra-deep perturbation zooms
+//! (down to `10^-28`), optionally binds a GPU reference-orbit storage buffer at `@binding(2)`,
+//! and supports smooth exponential zoom, pan, reset (`R`), iteration tuning (`[` / `]`), and `Esc`.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -17,6 +18,7 @@ use winit::{
     window::{Window, WindowId},
 };
 
+use crate::dd::Dd;
 use crate::error::WgpuFractalError;
 
 /// Default camera center on the real axis.
@@ -33,6 +35,8 @@ const MAX_ZOOM: f64 = 10.0;
 /// Compute shaders receive:
 /// - `@group(0) @binding(0)`: `var output_tex: texture_storage_2d<rgba8unorm, write>;`
 /// - `@group(0) @binding(1)`: `var<uniform> params: Params;`
+/// - `@group(0) @binding(2)` *(only when [`Self::uses_reference_orbit`] returns `true`)*:
+///   `var<storage, read> ref_orbit: array<vec2<f32>>;`
 pub trait FractalBackend: 'static {
     /// Uniform buffer struct expected by the compute shader.
     type UniformData: bytemuck::Pod + bytemuck::Zeroable + Copy + Send + Sync;
@@ -53,7 +57,13 @@ pub trait FractalBackend: 'static {
         1e-6
     }
 
-    /// Builds the backend-specific uniform payload from the current camera state.
+    /// Returns `true` when the compute shader expects a read-only reference-orbit storage buffer
+    /// (`array<vec2<f32>>`) at `@group(0) @binding(2)` for GPU Perturbation Theory.
+    fn uses_reference_orbit(&self) -> bool {
+        false
+    }
+
+    /// Builds the backend-specific uniform payload from `f64` camera coordinates.
     fn build_uniforms(
         &self,
         width: u32,
@@ -63,6 +73,30 @@ pub trait FractalBackend: 'static {
         center_y: f64,
         max_iter: u32,
     ) -> Self::UniformData;
+
+    /// Builds the frame uniforms (and optional reference orbit) from the full 106-bit [`Dd`]
+    /// camera coordinates. Backends using [`Self::uses_reference_orbit`] override this method.
+    fn build_frame(
+        &self,
+        width: u32,
+        height: u32,
+        zoom: f64,
+        center_x: Dd,
+        center_y: Dd,
+        max_iter: u32,
+    ) -> (Self::UniformData, Option<Vec<[f32; 2]>>) {
+        (
+            self.build_uniforms(
+                width,
+                height,
+                zoom,
+                center_x.to_f64(),
+                center_y.to_f64(),
+                max_iter,
+            ),
+            None,
+        )
+    }
 }
 
 /// Full-screen quad render shader reading directly from the compute storage texture.
@@ -93,18 +127,21 @@ struct GpuState<B: FractalBackend> {
     window: Arc<Window>,
 
     uniform_buffer: wgpu::Buffer,
+    ref_orbit_buffer: Option<wgpu::Buffer>,
+    ref_orbit_capacity: usize,
     compute_pipeline: wgpu::ComputePipeline,
     compute_bind_group: wgpu::BindGroup,
     compute_bind_group_layout: wgpu::BindGroupLayout,
 
     _texture: wgpu::Texture,
+    texture_view: wgpu::TextureView,
     render_pipeline: wgpu::RenderPipeline,
     render_bind_group: wgpu::BindGroup,
     render_bind_group_layout: wgpu::BindGroupLayout,
 
     zoom: f64,
-    center_x: f64,
-    center_y: f64,
+    center_x: Dd,
+    center_y: Dd,
     max_iter: u32,
     needs_compute: bool,
 
@@ -116,16 +153,64 @@ struct GpuState<B: FractalBackend> {
 }
 
 impl<B: FractalBackend> GpuState<B> {
+    fn build_compute_bind_group(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        texture_view: &wgpu::TextureView,
+        uniform_buffer: &wgpu::Buffer,
+        ref_orbit_buffer: Option<&wgpu::Buffer>,
+    ) -> wgpu::BindGroup {
+        if let Some(ref_buf) = ref_orbit_buffer {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("Compute Bind Group (Perturbation)"),
+                layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(texture_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: uniform_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: ref_buf.as_entire_binding(),
+                    },
+                ],
+            })
+        } else {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("Compute Bind Group"),
+                layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(texture_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: uniform_buffer.as_entire_binding(),
+                    },
+                ],
+            })
+        }
+    }
+
     fn create_dependent_resources(
         device: &wgpu::Device,
         width: u32,
         height: u32,
         uniform_buffer: &wgpu::Buffer,
+        ref_orbit_buffer: Option<&wgpu::Buffer>,
         compute_bind_group_layout: &wgpu::BindGroupLayout,
         render_bind_group_layout: &wgpu::BindGroupLayout,
-    ) -> (wgpu::Texture, wgpu::BindGroup, wgpu::BindGroup) {
-        // Decoupled RGBA8 storage texture: works identically across Metal (BGRA surface)
-        // and Vulkan/DX12 (RGBA or BGRA surface) with zero buffer-to-texture copies.
+    ) -> (
+        wgpu::Texture,
+        wgpu::TextureView,
+        wgpu::BindGroup,
+        wgpu::BindGroup,
+    ) {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Mandelbrot Compute Storage Texture"),
             size: wgpu::Extent3d {
@@ -142,21 +227,13 @@ impl<B: FractalBackend> GpuState<B> {
         });
 
         let texture_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-
-        let compute_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Compute Bind Group"),
-            layout: compute_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&texture_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: uniform_buffer.as_entire_binding(),
-                },
-            ],
-        });
+        let compute_bind_group = Self::build_compute_bind_group(
+            device,
+            compute_bind_group_layout,
+            &texture_view,
+            uniform_buffer,
+            ref_orbit_buffer,
+        );
 
         let render_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Render Bind Group"),
@@ -167,7 +244,7 @@ impl<B: FractalBackend> GpuState<B> {
             }],
         });
 
-        (texture, compute_bind_group, render_bind_group)
+        (texture, texture_view, compute_bind_group, render_bind_group)
     }
 
     async fn new(window: Arc<Window>, backend: B) -> Result<Self, WgpuFractalError> {
@@ -222,10 +299,11 @@ impl<B: FractalBackend> GpuState<B> {
         surface.configure(&device, &config);
 
         let zoom = DEFAULT_ZOOM;
-        let center_x = DEFAULT_CENTER_X;
-        let center_y = DEFAULT_CENTER_Y;
+        let center_x = Dd::from_f64(DEFAULT_CENTER_X);
+        let center_y = Dd::from_f64(DEFAULT_CENTER_Y);
         let max_iter = backend.default_max_iter().max(1);
-        let uniforms = backend.build_uniforms(width, height, zoom, center_x, center_y, max_iter);
+        let (uniforms, initial_orbit) =
+            backend.build_frame(width, height, zoom, center_x, center_y, max_iter);
 
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Params Uniform Buffer"),
@@ -235,31 +313,63 @@ impl<B: FractalBackend> GpuState<B> {
         });
         queue.write_buffer(&uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 
+        let uses_orbit = backend.uses_reference_orbit();
+        let (ref_orbit_buffer, ref_orbit_capacity) = if uses_orbit {
+            let orbit_slice = initial_orbit.as_deref().unwrap_or(&[[0.0, 0.0]; 2]);
+            let cap = orbit_slice.len().max(2).next_power_of_two().max(4096);
+            let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Viewer Reference Orbit Buffer"),
+                size: (cap * std::mem::size_of::<[f32; 2]>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            if !orbit_slice.is_empty() {
+                queue.write_buffer(&buf, 0, bytemuck::cast_slice(orbit_slice));
+            }
+            (Some(buf), cap)
+        } else {
+            (None, 0)
+        };
+
+        let mut layout_entries = vec![
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::StorageTexture {
+                    access: wgpu::StorageTextureAccess::WriteOnly,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+        ];
+        if uses_orbit {
+            layout_entries.push(wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            });
+        }
+
         let compute_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("Compute Bind Group Layout"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::StorageTexture {
-                            access: wgpu::StorageTextureAccess::WriteOnly,
-                            format: wgpu::TextureFormat::Rgba8Unorm,
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                ],
+                entries: &layout_entries,
             });
 
         let compute_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -328,14 +438,16 @@ impl<B: FractalBackend> GpuState<B> {
             cache: None,
         });
 
-        let (texture, compute_bind_group, render_bind_group) = Self::create_dependent_resources(
-            &device,
-            width,
-            height,
-            &uniform_buffer,
-            &compute_bind_group_layout,
-            &render_bind_group_layout,
-        );
+        let (texture, texture_view, compute_bind_group, render_bind_group) =
+            Self::create_dependent_resources(
+                &device,
+                width,
+                height,
+                &uniform_buffer,
+                ref_orbit_buffer.as_ref(),
+                &compute_bind_group_layout,
+                &render_bind_group_layout,
+            );
 
         Ok(Self {
             surface,
@@ -345,10 +457,13 @@ impl<B: FractalBackend> GpuState<B> {
             size: winit::dpi::PhysicalSize::new(width, height),
             window,
             uniform_buffer,
+            ref_orbit_buffer,
+            ref_orbit_capacity,
             compute_pipeline,
             compute_bind_group,
             compute_bind_group_layout,
             _texture: texture,
+            texture_view,
             render_pipeline,
             render_bind_group,
             render_bind_group_layout,
@@ -372,15 +487,17 @@ impl<B: FractalBackend> GpuState<B> {
             self.config.height = new_size.height;
             self.surface.configure(&self.device, &self.config);
 
-            let (tex, cbg, rbg) = Self::create_dependent_resources(
+            let (tex, view, cbg, rbg) = Self::create_dependent_resources(
                 &self.device,
                 new_size.width,
                 new_size.height,
                 &self.uniform_buffer,
+                self.ref_orbit_buffer.as_ref(),
                 &self.compute_bind_group_layout,
                 &self.render_bind_group_layout,
             );
             self._texture = tex;
+            self.texture_view = view;
             self.compute_bind_group = cbg;
             self.render_bind_group = rbg;
             self.update_uniforms();
@@ -389,23 +506,24 @@ impl<B: FractalBackend> GpuState<B> {
 
     fn reset_view(&mut self) {
         self.zoom = DEFAULT_ZOOM;
-        self.center_x = DEFAULT_CENTER_X;
-        self.center_y = DEFAULT_CENTER_Y;
+        self.center_x = Dd::from_f64(DEFAULT_CENTER_X);
+        self.center_y = Dd::from_f64(DEFAULT_CENTER_Y);
         self.max_iter = self.backend.default_max_iter().max(1);
         self.update_uniforms();
     }
 
     fn zoom_at_cursor(&mut self, zoom_factor: f64) {
         let old_zoom = self.zoom;
-        let min_zoom = self.backend.min_zoom().max(1e-15);
+        let min_zoom = self.backend.min_zoom().max(1e-30);
         let new_zoom = (old_zoom * zoom_factor).clamp(min_zoom, MAX_ZOOM);
 
         if let Some(pos) = self.last_cursor_pos {
             let aspect = f64::from(self.size.width) / f64::from(self.size.height);
             let uv_x = (pos.x / f64::from(self.size.width) - 0.5) * aspect;
             let uv_y = pos.y / f64::from(self.size.height) - 0.5;
-            self.center_x += uv_x * (old_zoom - new_zoom);
-            self.center_y += uv_y * (old_zoom - new_zoom);
+            let dz = Dd::from_f64(old_zoom) - Dd::from_f64(new_zoom);
+            self.center_x = self.center_x + dz.mul_f64(uv_x);
+            self.center_y = self.center_y + dz.mul_f64(uv_y);
         }
 
         self.zoom = new_zoom;
@@ -414,13 +532,13 @@ impl<B: FractalBackend> GpuState<B> {
 
     fn pan_fraction(&mut self, dx_frac: f64, dy_frac: f64) {
         let aspect = f64::from(self.size.width) / f64::from(self.size.height);
-        self.center_x += dx_frac * aspect * self.zoom;
-        self.center_y += dy_frac * self.zoom;
+        self.center_x = self.center_x + Dd::from_f64(dx_frac * aspect * self.zoom);
+        self.center_y = self.center_y + Dd::from_f64(dy_frac * self.zoom);
         self.update_uniforms();
     }
 
     fn update_uniforms(&mut self) {
-        let uniforms = self.backend.build_uniforms(
+        let (uniforms, maybe_orbit) = self.backend.build_frame(
             self.size.width,
             self.size.height,
             self.zoom,
@@ -430,6 +548,34 @@ impl<B: FractalBackend> GpuState<B> {
         );
         self.queue
             .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+
+        if let Some(orbit) = maybe_orbit {
+            let needed = orbit.len().max(2);
+            if self.ref_orbit_capacity < needed || self.ref_orbit_buffer.is_none() {
+                let cap = needed.next_power_of_two().max(4096);
+                let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("Viewer Reference Orbit Buffer"),
+                    size: (cap * std::mem::size_of::<[f32; 2]>()) as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                self.ref_orbit_buffer = Some(buf);
+                self.ref_orbit_capacity = cap;
+                self.compute_bind_group = Self::build_compute_bind_group(
+                    &self.device,
+                    &self.compute_bind_group_layout,
+                    &self.texture_view,
+                    &self.uniform_buffer,
+                    self.ref_orbit_buffer.as_ref(),
+                );
+            }
+            if let Some(buf) = &self.ref_orbit_buffer
+                && !orbit.is_empty()
+            {
+                self.queue.write_buffer(buf, 0, bytemuck::cast_slice(&orbit));
+            }
+        }
+
         self.needs_compute = true;
     }
 
@@ -606,7 +752,10 @@ impl<B: FractalBackend> ApplicationHandler for MandelbrotApp<B> {
                 ..
             } => {
                 if state.debug_events {
-                    eprintln!("[mandel-event] MouseInput button={button:?} state={button_state:?} pos={:?}", state.last_cursor_pos);
+                    eprintln!(
+                        "[mandel-event] MouseInput button={button:?} state={button_state:?} pos={:?}",
+                        state.last_cursor_pos
+                    );
                 }
                 match button {
                     MouseButton::Left => {
@@ -645,8 +794,10 @@ impl<B: FractalBackend> ApplicationHandler for MandelbrotApp<B> {
                         eprintln!("[mandel-event] Drag dx={dx:.1} dy={dy:.1}");
                     }
                     let aspect = f64::from(state.size.width) / f64::from(state.size.height);
-                    state.center_x -= (dx / f64::from(state.size.width)) * aspect * state.zoom;
-                    state.center_y -= (dy / f64::from(state.size.height)) * state.zoom;
+                    state.center_x = state.center_x
+                        - Dd::from_f64((dx / f64::from(state.size.width)) * aspect * state.zoom);
+                    state.center_y = state.center_y
+                        - Dd::from_f64((dy / f64::from(state.size.height)) * state.zoom);
                     state.update_uniforms();
                     state.window.request_redraw();
                 }
@@ -656,7 +807,6 @@ impl<B: FractalBackend> ApplicationHandler for MandelbrotApp<B> {
                 if state.debug_events {
                     eprintln!("[mandel-event] MouseWheel delta={delta:?} phase={phase:?}");
                 }
-                // Exponential zoom prevents negative zoom factors on fast trackpad gestures.
                 let scroll_delta = match delta {
                     MouseScrollDelta::LineDelta(_, y) => f64::from(y) * 0.18,
                     MouseScrollDelta::PixelDelta(pos) => pos.y * 0.01,
@@ -668,7 +818,6 @@ impl<B: FractalBackend> ApplicationHandler for MandelbrotApp<B> {
                 if state.debug_events {
                     eprintln!("[mandel-event] PinchGesture delta={delta:.4} phase={phase:?}");
                 }
-                // Native macOS trackpad pinch-to-zoom support.
                 state.zoom_at_cursor((-delta * 1.5).exp());
                 state.window.request_redraw();
             }

@@ -1,58 +1,24 @@
-use mandelbrot_wgpu::{FractalBackend, WgpuFractalError, split_f64};
+use mandelbrot_wgpu::{Dd, FractalBackend, WgpuFractalError, build_reference_orbit_dd};
 
 const COMPUTE_SHADER: &str = r#"
 struct Params {
     width: u32,
     height: u32,
     max_iter: u32,
+    ref_len: u32,
+    delta_origin_x: f32,
+    delta_origin_y: f32,
+    step_x: f32,
+    step_y: f32,
+    ref_cr: f32,
+    ref_ci: f32,
     _pad0: u32,
-    zoom_hi: f32,
-    zoom_lo: f32,
-    center_x_hi: f32,
-    center_x_lo: f32,
-    center_y_hi: f32,
-    center_y_lo: f32,
-    zero_guard: f32,
-    _pad1: f32,
+    _pad1: u32,
 }
 
 @group(0) @binding(0) var output_tex: texture_storage_2d<rgba8unorm, write>;
 @group(0) @binding(1) var<uniform> params: Params;
-
-fn ds_two_sum(a: f32, b: f32) -> vec2<f32> {
-    let s = a + b;
-    let v = (s + params.zero_guard) - a;
-    let e = (a - ((s + params.zero_guard) - v)) + (b - v);
-    return vec2<f32>(s, e);
-}
-
-fn ds_quick_two_sum(a: f32, b: f32) -> vec2<f32> {
-    let s = a + b;
-    let e = b - ((s + params.zero_guard) - a);
-    return vec2<f32>(s, e);
-}
-
-fn ds_add(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
-    let s = ds_two_sum(a.x, b.x);
-    let t = a.y + b.y;
-    return ds_quick_two_sum(s.x, s.y + t);
-}
-
-fn ds_sub(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
-    return ds_add(a, vec2<f32>(-b.x, -b.y));
-}
-
-fn ds_mul(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
-    let hi = a.x * b.x;
-    let lo = fma(a.x, b.x, -hi) + a.x * b.y + a.y * b.x;
-    return ds_quick_two_sum(hi, lo);
-}
-
-fn ds_sqr(a: vec2<f32>) -> vec2<f32> {
-    let hi = a.x * a.x;
-    let lo = fma(a.x, a.x, -hi) + (a.x * a.y) * 2.0;
-    return ds_quick_two_sum(hi, lo);
-}
+@group(0) @binding(2) var<storage, read> ref_orbit: array<vec2<f32>>;
 
 fn hsv_to_rgb(c: vec3<f32>) -> vec3<f32> {
     let k = vec4<f32>(1.0, 2.0 / 3.0, 1.0 / 3.0, 3.0);
@@ -77,42 +43,51 @@ fn compute_main(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
 
-    let aspect = f32(params.width) / f32(params.height);
-    let uv_x = (f32(id.x) / f32(params.width) - 0.5) * aspect;
-    let uv_y = (f32(id.y) / f32(params.height) - 0.5);
+    let dcr = params.delta_origin_x + f32(id.x) * params.step_x;
+    let dci = params.delta_origin_y + f32(id.y) * params.step_y;
 
-    let zoom = vec2<f32>(params.zoom_hi, params.zoom_lo);
-    let center_x = vec2<f32>(params.center_x_hi, params.center_x_lo);
-    let center_y = vec2<f32>(params.center_y_hi, params.center_y_lo);
-
-    let x = ds_add(center_x, ds_mul(vec2<f32>(uv_x, 0.0), zoom));
-    let y = ds_add(center_y, ds_mul(vec2<f32>(uv_y, 0.0), zoom));
-
-    if (is_in_cardioid_or_bulb(x.x, y.x)) {
+    if (is_in_cardioid_or_bulb(params.ref_cr + dcr, params.ref_ci + dci)) {
         textureStore(output_tex, vec2<i32>(id.xy), vec4<f32>(0.0, 0.0, 0.0, 1.0));
         return;
     }
 
-    var zx = vec2<f32>(0.0, 0.0);
-    var zy = vec2<f32>(0.0, 0.0);
-    var iteration = 0u;
     let max_iteration = max(params.max_iter, 1u);
+    var dr = 0.0;
+    var di = 0.0;
+    var m = 0u;
+    var z_sq = 0.0;
+    var iteration = max_iteration;
 
-    while (zx.x * zx.x + zy.x * zy.x < 256.0 && iteration < max_iteration) {
-        let zx_sqr = ds_sqr(zx);
-        let zy_sqr = ds_sqr(zy);
-        let diff = ds_sub(zx_sqr, zy_sqr);
-        let temp = ds_add(diff, x);
-        let zxzy = ds_mul(zx, zy);
-        let two_zxzy = zxzy * 2.0;
-        zy = ds_add(two_zxzy, y);
-        zx = temp;
-        iteration += 1u;
+    for (var i = 0u; i < max_iteration; i = i + 1u) {
+        var zm = ref_orbit[m];
+        let zr = zm.x + dr;
+        let zi = zm.y + di;
+        let r2 = zr * zr + zi * zi;
+        if (r2 > 256.0) {
+            z_sq = r2;
+            iteration = i;
+            break;
+        }
+
+        // Zhuoran single-reference rebasing back to `Z_0 = (0, 0)` whenever `|z|^2 < |delta|^2`
+        // or the reference orbit ends.
+        let d2 = dr * dr + di * di;
+        if (r2 < d2 || m >= params.ref_len) {
+            dr = zr;
+            di = zi;
+            m = 0u;
+            zm = vec2<f32>(0.0, 0.0);
+        }
+
+        let next_dr = 2.0 * (zm.x * dr - zm.y * di) + (dr * dr - di * di) + dcr;
+        let next_di = 2.0 * (zm.x * di + zm.y * dr) + (2.0 * dr * di) + dci;
+        dr = next_dr;
+        di = next_di;
+        m = m + 1u;
     }
 
     var color = vec4<f32>(0.0, 0.0, 0.0, 1.0);
     if (iteration < max_iteration) {
-        let z_sq = zx.x * zx.x + zy.x * zy.x;
         let smooth_iter = f32(iteration) + 1.0 - log2(log2(z_sq) * 0.5);
         let hue = fract(smooth_iter * 0.05);
         let rgb = hsv_to_rgb(vec3<f32>(hue, 0.8, 1.0));
@@ -123,32 +98,33 @@ fn compute_main(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 "#;
 
-/// Uniform buffer payload for the emulated `f64` (double-single) viewer compute shader.
+/// Uniform buffer payload for the GPU Perturbation (`106-bit` reference orbit + `f32` delta) viewer.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct Uniforms64 {
+pub struct UniformsPerturb {
     width: u32,
     height: u32,
     max_iter: u32,
+    ref_len: u32,
+    delta_origin_x: f32,
+    delta_origin_y: f32,
+    step_x: f32,
+    step_y: f32,
+    ref_cr: f32,
+    ref_ci: f32,
     _pad0: u32,
-    zoom_hi: f32,
-    zoom_lo: f32,
-    center_x_hi: f32,
-    center_x_lo: f32,
-    center_y_hi: f32,
-    center_y_lo: f32,
-    zero_guard: f32,
-    _pad1: f32,
+    _pad1: u32,
 }
 
-/// Emulated double-single (`ds64`) Mandelbrot viewer backend.
+/// Deep-zoom Mandelbrot viewer backend powered by GPU Perturbation Theory + Zhuoran Rebasing
+/// around a 106-bit CPU Double-Double ([`Dd`]) reference orbit (smooth down to `Zoom ~ 2.5e28x`).
 pub struct Mandel64Backend;
 
 impl FractalBackend for Mandel64Backend {
-    type UniformData = Uniforms64;
+    type UniformData = UniformsPerturb;
 
     fn window_title(&self) -> &'static str {
-        "Mandelbrot Set (f64 Emulation)"
+        "Mandelbrot Set (GPU Perturbation 106-bit)"
     }
 
     fn compute_shader(&self) -> &'static str {
@@ -160,7 +136,11 @@ impl FractalBackend for Mandel64Backend {
     }
 
     fn min_zoom(&self) -> f64 {
-        1e-12
+        1e-28
+    }
+
+    fn uses_reference_orbit(&self) -> bool {
+        true
     }
 
     fn build_uniforms(
@@ -172,24 +152,67 @@ impl FractalBackend for Mandel64Backend {
         center_y: f64,
         max_iter: u32,
     ) -> Self::UniformData {
-        let (z_hi, z_lo) = split_f64(zoom);
-        let (cx_hi, cx_lo) = split_f64(center_x);
-        let (cy_hi, cy_lo) = split_f64(center_y);
-
-        Uniforms64 {
+        self.build_frame(
             width,
             height,
+            zoom,
+            Dd::from_f64(center_x),
+            Dd::from_f64(center_y),
             max_iter,
+        )
+        .0
+    }
+
+    fn build_frame(
+        &self,
+        width: u32,
+        height: u32,
+        zoom: f64,
+        center_x: Dd,
+        center_y: Dd,
+        max_iter: u32,
+    ) -> (Self::UniformData, Option<Vec<[f32; 2]>>) {
+        let w_f64 = f64::from(width.max(1));
+        let h_f64 = f64::from(height.max(1));
+        let aspect = w_f64 / h_f64;
+
+        let span_x = aspect * zoom;
+        let step_x = span_x / w_f64;
+        let step_y = zoom / h_f64;
+
+        let origin_x = center_x - Dd::from_f64(0.5 * span_x);
+        let origin_y = center_y - Dd::from_f64(0.5 * zoom);
+
+        let ref_orbit = build_reference_orbit_dd(
+            origin_x,
+            origin_y,
+            Dd::from_f64(step_x),
+            Dd::ZERO,
+            Dd::ZERO,
+            Dd::from_f64(step_y),
+            width,
+            height,
+            false,
+            (Dd::ZERO, Dd::ZERO),
+            max_iter.max(1),
+        );
+
+        let uniforms = UniformsPerturb {
+            width,
+            height,
+            max_iter: max_iter.max(1),
+            ref_len: ref_orbit.ref_len,
+            delta_origin_x: ref_orbit.delta_origin.0,
+            delta_origin_y: ref_orbit.delta_origin.1,
+            step_x: step_x as f32,
+            step_y: step_y as f32,
+            ref_cr: ref_orbit.ref_point_f32.0,
+            ref_ci: ref_orbit.ref_point_f32.1,
             _pad0: 0,
-            zoom_hi: z_hi,
-            zoom_lo: z_lo,
-            center_x_hi: cx_hi,
-            center_x_lo: cx_lo,
-            center_y_hi: cy_hi,
-            center_y_lo: cy_lo,
-            zero_guard: 0.0,
-            _pad1: 0.0,
-        }
+            _pad1: 0,
+        };
+
+        (uniforms, Some(ref_orbit.orbit))
     }
 }
 

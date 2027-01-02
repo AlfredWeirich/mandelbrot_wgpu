@@ -122,7 +122,7 @@ struct Params {
     julia_ci_hi: f32,
     julia_ci_lo: f32,
     explode_val: f32,
-    zero_guard: f32,
+    zero_mask: u32,
     _pad0: u32,
     _pad1: u32,
 }
@@ -130,25 +130,37 @@ struct Params {
 @group(0) @binding(0) var<storage, read_write> iterations_out: array<f32>;
 @group(0) @binding(1) var<uniform> params: Params;
 
-// Guarded subtraction helper preventing aggressive fast-math algebraic contraction
-// (e.g. `(a + b) - a -> b`) on backends such as Apple Metal.
-fn ds_two_sum(a: f32, b: f32) -> vec2<f32> {
-    let s = a + b;
-    let v = (s + params.zero_guard) - a;
-    let e = (a - ((s + params.zero_guard) - v)) + (b - v);
-    return vec2<f32>(s, e);
+// Opaque IEEE-754 value barrier: bitwise OR with runtime uniform `zero_mask = 0u` prevents
+// GPU shader compilers with `-ffast-math` (e.g. Metal `MTLCompileOptions.fastMathEnabled = YES`)
+// from reassociating `(a + b) - a -> b`, performing CSE across rounded intermediates, or
+// contracting `p = a * b` before `fma(a, b, -p)`.
+fn ds_keep(x: f32) -> f32 {
+    return bitcast<f32>(bitcast<u32>(x) | params.zero_mask);
 }
 
 fn ds_quick_two_sum(a: f32, b: f32) -> vec2<f32> {
-    let s = a + b;
-    let e = b - ((s + params.zero_guard) - a);
+    let s = ds_keep(a + b);
+    let v = ds_keep(s - a);
+    let e = b - v;
     return vec2<f32>(s, e);
 }
 
+fn ds_two_sum(a: f32, b: f32) -> vec2<f32> {
+    let s = ds_keep(a + b);
+    let v = ds_keep(s - a);
+    let sv = ds_keep(s - v);
+    let a_err = ds_keep(a - sv);
+    let b_err = ds_keep(b - v);
+    return vec2<f32>(s, a_err + b_err);
+}
+
+// Full IEEE-style double-single addition (Hida-Li-Bailey), preserving ~48-bit accuracy
+// even under strong cancellation (such as `zr^2 - zi^2` near `|zr| == |zi|`).
 fn ds_add(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
     let s = ds_two_sum(a.x, b.x);
-    let t = a.y + b.y;
-    return ds_quick_two_sum(s.x, s.y + t);
+    let t = ds_two_sum(a.y, b.y);
+    let c = ds_two_sum(s.x, ds_keep(s.y + t.x));
+    return ds_quick_two_sum(c.x, ds_keep(c.y + t.y));
 }
 
 fn ds_sub(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
@@ -156,21 +168,24 @@ fn ds_sub(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
 }
 
 fn ds_mul(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
-    let p = a.x * b.x;
-    let e = fma(a.x, b.x, -p) + a.x * b.y + a.y * b.x;
-    return ds_quick_two_sum(p, e);
+    let p = ds_keep(a.x * b.x);
+    let err = ds_keep(fma(a.x, b.x, -p));
+    let cross = ds_keep(a.x * b.y + a.y * b.x);
+    return ds_quick_two_sum(p, err + cross);
 }
 
 fn ds_mul_f32(a: vec2<f32>, b: f32) -> vec2<f32> {
-    let p = a.x * b;
-    let e = fma(a.x, b, -p) + a.y * b;
-    return ds_quick_two_sum(p, e);
+    let p = ds_keep(a.x * b);
+    let err = ds_keep(fma(a.x, b, -p));
+    let cross = a.y * b;
+    return ds_quick_two_sum(p, err + cross);
 }
 
 fn ds_sqr(a: vec2<f32>) -> vec2<f32> {
-    let p = a.x * a.x;
-    let e = fma(a.x, a.x, -p) + 2.0 * a.x * a.y;
-    return ds_quick_two_sum(p, e);
+    let p = ds_keep(a.x * a.x);
+    let err = ds_keep(fma(a.x, a.x, -p));
+    let cross = 2.0 * (a.x * a.y);
+    return ds_quick_two_sum(p, err + cross);
 }
 
 fn is_in_cardioid_or_bulb(cr: f32, ci: f32) -> bool {
@@ -229,17 +244,155 @@ fn compute_main(@builtin(global_invocation_id) id: vec3<u32>) {
 
     let explode = params.explode_val;
     for (var i: u32 = 0u; i < max_iter; i = i + 1u) {
-        let r2 = zr.x * zr.x + zi.x * zi.x;
+        let zr2 = ds_sqr(zr);
+        let zi2 = ds_sqr(zi);
+        let r2 = zr2.x + zi2.x;
         if (r2 > explode) {
             iterations_out[idx] = f32(i) + 1.0 - log2(log2(r2) * 0.5);
             return;
         }
-        let zr2 = ds_sqr(zr);
-        let zi2 = ds_sqr(zi);
         let next_zr = ds_add(ds_sub(zr2, zi2), cr);
         let two_zr_zi = ds_mul(zr, zi) * 2.0;
         zi = ds_add(two_zr_zi, ci);
         zr = next_zr;
+    }
+
+    if (params.is_julia != 0u) {
+        iterations_out[idx] = 0.0;
+    } else {
+        iterations_out[idx] = f32(max_iter);
+    }
+}
+"#;
+
+/// GPU Perturbation Theory (`f32` delta orbit around a high-precision CPU reference orbit `Z_m`,
+/// equipped with Zhuoran single-reference rebasing to eliminate glitches down to `~10^-32`).
+pub const COMPUTE_ITER_PERTURB_SHADER: &str = r#"
+struct Params {
+    width: u32,
+    height: u32,
+    max_iter: u32,
+    is_julia: u32,
+    ref_len: u32,
+    _pad0: u32,
+    delta_origin_x: f32,
+    delta_origin_y: f32,
+    dx_x: f32,
+    dy_x: f32,
+    dx_y: f32,
+    dy_y: f32,
+    ref_cr: f32,
+    ref_ci: f32,
+    julia_cr: f32,
+    julia_ci: f32,
+    explode_val: f32,
+    _pad1: u32,
+    _pad2: u32,
+    _pad3: u32,
+}
+
+@group(0) @binding(0) var<storage, read_write> iterations_out: array<f32>;
+@group(0) @binding(1) var<uniform> params: Params;
+@group(0) @binding(2) var<storage, read> ref_orbit: array<vec2<f32>>;
+
+fn is_in_cardioid_or_bulb(cr: f32, ci: f32) -> bool {
+    let y2 = ci * ci;
+    let xm = cr - 0.25;
+    let q = xm * xm + y2;
+    if (q * (q + xm) + 1e-5 < 0.25 * y2) {
+        return true;
+    }
+    let xp1 = cr + 1.0;
+    return (xp1 * xp1 + y2 + 1e-5) < 0.0625;
+}
+
+@compute @workgroup_size(16, 16)
+fn compute_main(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= params.width || id.y >= params.height) {
+        return;
+    }
+
+    let fx = f32(id.x);
+    let fy = f32(id.y);
+    let dpx = params.delta_origin_x + fx * params.dx_x + fy * params.dx_y;
+    let dpy = params.delta_origin_y + fx * params.dy_x + fy * params.dy_y;
+
+    let max_iter = max(params.max_iter, 1u);
+    let idx = id.y * params.width + id.x;
+
+    var dr: f32;
+    var di: f32;
+    var dcr: f32;
+    var dci: f32;
+
+    if (params.is_julia != 0u) {
+        dr = dpx;
+        di = dpy;
+        dcr = 0.0;
+        dci = 0.0;
+    } else {
+        if (is_in_cardioid_or_bulb(params.ref_cr + dpx, params.ref_ci + dpy)) {
+            iterations_out[idx] = f32(max_iter);
+            return;
+        }
+        dr = 0.0;
+        di = 0.0;
+        dcr = dpx;
+        dci = dpy;
+    }
+
+    let explode = params.explode_val;
+    var m: u32 = 0u;
+    var julia_direct: bool = false;
+    var direct_zr: f32 = 0.0;
+    var direct_zi: f32 = 0.0;
+
+    for (var i: u32 = 0u; i < max_iter; i = i + 1u) {
+        if (julia_direct) {
+            let r2 = direct_zr * direct_zr + direct_zi * direct_zi;
+            if (r2 > explode) {
+                iterations_out[idx] = f32(i) + 1.0 - log2(log2(r2) * 0.5);
+                return;
+            }
+            let nzr = direct_zr * direct_zr - direct_zi * direct_zi + params.julia_cr;
+            direct_zi = 2.0 * direct_zr * direct_zi + params.julia_ci;
+            direct_zr = nzr;
+            continue;
+        }
+
+        var zm = ref_orbit[m];
+        let zr = zm.x + dr;
+        let zi = zm.y + di;
+        let r2 = zr * zr + zi * zi;
+        if (r2 > explode) {
+            iterations_out[idx] = f32(i) + 1.0 - log2(log2(r2) * 0.5);
+            return;
+        }
+
+        if (params.is_julia == 0u) {
+            // Zhuoran single-reference rebasing: when the full orbit `z` passes closer to
+            // `Z_0 = 0` than to `Z_m` (`|z|^2 < |delta|^2`), or when the reference orbit ends,
+            // rebase `delta = z` back to `m = 0` (`Z_0 = (0, 0)`).
+            let d2 = dr * dr + di * di;
+            if (r2 < d2 || m >= params.ref_len) {
+                dr = zr;
+                di = zi;
+                m = 0u;
+                zm = vec2<f32>(0.0, 0.0);
+            }
+        } else if (m >= params.ref_len) {
+            julia_direct = true;
+            direct_zr = zr * zr - zi * zi + params.julia_cr;
+            direct_zi = 2.0 * zr * zi + params.julia_ci;
+            continue;
+        }
+
+        // Perturbation step: delta_{n+1} = 2 * Z_m * delta + delta^2 + dc
+        let next_dr = 2.0 * (zm.x * dr - zm.y * di) + (dr * dr - di * di) + dcr;
+        let next_di = 2.0 * (zm.x * di + zm.y * dr) + (2.0 * dr * di) + dci;
+        dr = next_dr;
+        di = next_di;
+        m = m + 1u;
     }
 
     if (params.is_julia != 0u) {
