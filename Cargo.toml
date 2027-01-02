@@ -1,25 +1,40 @@
 [package]
 name = "mandelbrot_wgpu"
-version = "0.0.5"
-edition = "2021"
-description = "Interactive GPU-accelerated Mandelbrot fractal explorer using wgpu compute shaders (f32 and emulated f64)"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "GPU-accelerated Mandelbrot & Julia compute engine and optional interactive viewer using wgpu compute shaders (f32 and emulated f64)"
+readme = "README.md"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/AlfredWeirich/mandelbrot_wgpu"
-keywords = ["mandelbrot", "fractal", "wgpu", "shader", "graphics"]
+keywords = ["mandelbrot", "julia", "fractal", "wgpu", "shader"]
 categories = ["graphics", "rendering", "visualization", "mathematics"]
-exclude = [".tokensave/**", ".git_save/**", ".DS_Store"]
+include = [
+    "src/**",
+    "Cargo.toml",
+    "README.md",
+    "LICENSE-MIT",
+    "LICENSE-APACHE",
+]
+
+[features]
+default = ["viewer"]
+viewer = ["dep:winit"]
 
 [dependencies]
-pollster = "0.3"
 bytemuck = { version = "1.21.0", features = ["derive"] }
+pollster = "0.3"
+thiserror = "2.0"
+tracing = "0.1"
 wgpu = "29"
-winit = "0.30"
+winit = { version = "0.30", optional = true }
 
 [[bin]]
 name = "mandel32"
 path = "src/bin/mandel_f32.rs"
-
+required-features = ["viewer"]
 
 [[bin]]
 name = "mandel64"
 path = "src/bin/mandel_f64.rs"
+required-features = ["viewer"]
